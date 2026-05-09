@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>Llinás 张量几何空间认知仿真</title>
+    <style>
+        body { font-family: sans-serif; display: flex; flex-direction: column; align-items: center; background-color: #f5f5f5; margin-top: 20px;}
+        canvas { background-color: #fff; border: 1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.1); margin-top: 20px;}
+        .controls { display: flex; gap: 10px; }
+        button { padding: 10px 15px; font-size: 14px; cursor: pointer; border: none; border-radius: 4px; background-color: #007bff; color: white; }
+        button:hover { background-color: #0056b3; }
+        .desc { margin-top: 10px; color: #555; max-width: 800px; line-height: 1.5; }
+    </style>
+</head>
+<body>
+
+    <h2>空间认知的三种度量张量策略</h2>
+    <div class="controls">
+        <button onclick="startSimulation('covariant')">1. 协变直接执行 (图5B 辨距不良)</button>
+        <button onclick="startSimulation('constant')">2. 恒定度量张量 (图5C 系统畸变)</button>
+        <button onclick="startSimulation('dynamic')">3. 动态度量张量 (图5D 完美协同)</button>
+    </div>
+    <div class="desc" id="statusText">请选择上方的一种控制策略开始仿真。</div>
+
+    <canvas id="simCanvas" width="800" height="500"></canvas>
+
+<script>
+const canvas = document.getElementById('simCanvas');
+const ctx = canvas.getContext('2d');
+
+// 机械臂物理参数
+const L1 = 140, L2 = 120, L3 = 100; // 臂长加长，轻松够到OK
+const baseX = 400, baseY = 400;     // 基座坐标
+
+// 状态变量
+let theta = [-1.5, 0.5, 0.5]; // 初始关节角
+let trajectory = [];          // 要画的目标路径点
+let pathIndex = 0;            // 当前画到哪了
+let trace = [];               // 机械臂实际走过的轨迹
+let animFrame;
+let strategy = '';
+let G_const = null;           // 用于恒定张量的初始变换矩阵
+
+// 生成 "OK" 的目标轨迹点
+function generateOKTrajectory() {
+    let pts = [];
+    // 字母 O (圆)
+    const cx = 330, cy = 200, r = 40;
+    for(let a=0; a<=Math.PI*2.1; a+=0.1) {
+        pts.push({x: cx + r*Math.cos(a), y: cy + r*Math.sin(a)});
+    }
+    // 字母 K 的一竖
+    for(let y=160; y<=240; y+=4) { pts.push({x: 420, y: y}); }
+    // 字母 K 的上斜杠
+    for(let i=0; i<=1; i+=0.1) { pts.push({x: 420 + i*40, y: 200 - i*40}); }
+    // 字母 K 的下斜杠
+    for(let i=0; i<=1; i+=0.1) { pts.push({x: 420 + i*40, y: 200 + i*40}); }
+    return pts;
+}
+
+// 计算正运动学 (根据关节角算末端位置和各个关节坐标)
+function forwardKinematics(th) {
+    let x1 = baseX + L1 * Math.cos(th[0]);
+    let y1 = baseY + L1 * Math.sin(th[0]);
+    let x2 = x1 + L2 * Math.cos(th[0]+th[1]);
+    let y2 = y1 + L2 * Math.sin(th[0]+th[1]);
+    let x3 = x2 + L3 * Math.cos(th[0]+th[1]+th[2]);
+    let y3 = y2 + L3 * Math.sin(th[0]+th[1]+th[2]);
+    return { pts: [{x:baseX, y:baseY}, {x:x1, y:y1}, {x:x2, y:y2}, {x:x3, y:y3}], end: {x:x3, y:y3} };
+}
+
+// 计算雅可比矩阵 Jacobian J (2x3)
+function getJacobian(th) {
+    let s1 = Math.sin(th[0]), c1 = Math.cos(th[0]);
+    let s12 = Math.sin(th[0]+th[1]), c12 = Math.cos(th[0]+th[1]);
+    let s123 = Math.sin(th[0]+th[1]+th[2]), c123 = Math.cos(th[0]+th[1]+th[2]);
+    return [
+        [ -L1*s1 - L2*s12 - L3*s123,  -L2*s12 - L3*s123,  -L3*s123 ], // J_11, J_12, J_13
+        [  L1*c1 + L2*c12 + L3*c123,   L2*c12 + L3*c123,   L3*c123 ]  // J_21, J_22, J_23
+    ];
+}
+
+// 核心神经几何计算：度量张量映射
+function computeDeltaTheta(J, dx, dy, strat) {
+    // 1. 提取协变分量 Covariant: U_cov = J^T * dX 
+    // (这就是感官提取特征，分别向三根肌肉轴做垂线)
+    let U_cov = [
+        J[0][0]*dx + J[1][0]*dy,
+        J[0][1]*dx + J[1][1]*dy,
+        J[0][2]*dx + J[1][2]*dy
+    ];
+
+    if (strat === 'covariant') {
+        // 图5B：直接把协变分量作为动作执行（会有严重的非正交畸变）
+        const k = 0.00005; // 加上一个小系数防止直接发散爆炸
+        return [U_cov[0]*k, U_cov[1]*k, U_cov[2]*k];
+    } 
+    
+    // 以下为带有小脑逆变度量张量的策略
+    // J * J^T = 2x2 矩阵
+    let jjT = [
+        [J[0][0]*J[0][0] + J[0][1]*J[0][1] + J[0][2]*J[0][2], J[0][0]*J[1][0] + J[0][1]*J[1][1] + J[0][2]*J[1][2]],
+        [J[1][0]*J[0][0] + J[1][1]*J[0][1] + J[1][2]*J[0][2], J[1][0]*J[1][0] + J[1][1]*J[1][1] + J[1][2]*J[1][2]]
+    ];
+    // 求 2x2 的逆 (这就是局部的张量逆变换)
+    let det = jjT[0][0]*jjT[1][1] - jjT[0][1]*jjT[1][0];
+    let invJJt = [
+        [ jjT[1][1]/det, -jjT[0][1]/det],
+        [-jjT[1][0]/det,  jjT[0][0]/det]
+    ];
+
+    // J^T * (JJ^T)^-1 (也就是伪逆 Pseudo-Inverse)
+    let pseudoInv = [
+        [J[0][0]*invJJt[0][0] + J[1][0]*invJJt[1][0], J[0][0]*invJJt[0][1] + J[1][0]*invJJt[1][1]],
+        [J[0][1]*invJJt[0][0] + J[1][1]*invJJt[1][0], J[0][1]*invJJt[0][1] + J[1][1]*invJJt[1][1]],
+        [J[0][2]*invJJt[0][0] + J[1][2]*invJJt[1][0], J[0][2]*invJJt[0][1] + J[1][2]*invJJt[1][1]]
+    ];
+
+    if (strat === 'dynamic') {
+        // 图5D：动态度量张量 (每次都根据当前姿态更新几何)
+        return [
+            pseudoInv[0][0]*dx + pseudoInv[0][1]*dy,
+            pseudoInv[1][0]*dx + pseudoInv[1][1]*dy,
+            pseudoInv[2][0]*dx + pseudoInv[2][1]*dy
+        ];
+    } else if (strat === 'constant') {
+        // 图5C：恒定度量张量 (用开始时的空间几何强套到后面的动作上)
+        if (!G_const) G_const = pseudoInv; // 记住初始的张量矩阵
+        return [
+            G_const[0][0]*dx + G_const[0][1]*dy,
+            G_const[1][0]*dx + G_const[1][1]*dy,
+            G_const[2][0]*dx + G_const[2][1]*dy
+        ];
+    }
+}
+
+// 仿真主循环
+function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // 1. 画背景的目标 "OK" (浅灰色)
+    ctx.strokeStyle = '#eee';
+    ctx.lineWidth = 15;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for(let i=0; i<trajectory.length; i++) {
+        if(i===0) ctx.moveTo(trajectory[i].x, trajectory[i].y);
+        else ctx.lineTo(trajectory[i].x, trajectory[i].y);
+    }
+    ctx.stroke();
+
+    // 控制逻辑
+    let fk = forwardKinematics(theta);
+    if (pathIndex < trajectory.length) {
+        let target = trajectory[pathIndex];
+        let dx = target.x - fk.end.x;
+        let dy = target.y - fk.end.y;
+        
+        let dist = Math.sqrt(dx*dx + dy*dy);
+        if (dist < 2) {
+            pathIndex++; // 到达当前点，前往下一个
+        } else {
+            // 控制单步步长，让动画不至于太快
+            let step = Math.min(dist, 5); 
+            let j = getJacobian(theta);
+            let dTheta = computeDeltaTheta(j, (dx/dist)*step, (dy/dist)*step, strategy);
+            
+            theta[0] += dTheta[0];
+            theta[1] += dTheta[1];
+            theta[2] += dTheta[2];
+            fk = forwardKinematics(theta); // 更新位置
+        }
+        trace.push({x: fk.end.x, y: fk.end.y});
+    }
+
+    // 2. 画实际留下的轨迹 (红色)
+    ctx.strokeStyle = '#d93025';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for(let i=0; i<trace.length; i++) {
+        if(i===0) ctx.moveTo(trace[i].x, trace[i].y);
+        else ctx.lineTo(trace[i].x, trace[i].y);
+    }
+    ctx.stroke();
+
+    // 3. 画机械臂 (黑色)
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    for(let i=0; i<fk.pts.length; i++) {
+        if(i===0) ctx.moveTo(fk.pts[i].x, fk.pts[i].y);
+        else ctx.lineTo(fk.pts[i].x, fk.pts[i].y);
+    }
+    ctx.stroke();
+    // 关节蓝点
+    ctx.fillStyle = '#1a73e8';
+    for(let i=0; i<fk.pts.length; i++) {
+        ctx.beginPath();
+        ctx.arc(fk.pts[i].x, fk.pts[i].y, 6, 0, Math.PI*2);
+        ctx.fill();
+    }
+
+    if (pathIndex < trajectory.length) {
+        animFrame = requestAnimationFrame(draw);
+    }
+}
+
+// 重置并启动
+function startSimulation(strat) {
+    cancelAnimationFrame(animFrame);
+    strategy = strat;
+    theta = [-1.5, 0.5, 0.5]; // 重置关节
+    trajectory = generateOKTrajectory();
+    pathIndex = 0;
+    trace = [];
+    G_const = null; 
+    
+    const texts = {
+        'covariant': "<b>策略1：直接协变。</b>把在各肌肉轴上的独立预期（内积）直接当成驱动信号。导致完全无法形成合力的“辨距不良”。",
+        'constant': "<b>策略2：恒定度量张量。</b>在初始位置计算了一次小脑空间逆矩阵，并死板地用到全程。画圈时还行，拉长时就会发生“斜切畸变”。",
+        'dynamic': "<b>策略3：动态度量张量。</b>小脑网络实时更新局部的黎曼流形度量逆阵（伪逆计算），完美协同三块肌肉画出精确的OK。"
+    }
+    document.getElementById('statusText').innerHTML = texts[strat];
+    draw();
+}
+</script>
+</body>
+</html>
